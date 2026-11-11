@@ -27,7 +27,9 @@ Code.pul
 /build/
 /build-*/
 /*native-build/
+/native-build/
 /native-build-macos/
+/native-build-macos*/
 /.build-output/
 /.build-test/
 /local-products/
