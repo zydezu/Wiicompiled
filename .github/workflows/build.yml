@@ -59,6 +59,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test Linux prebuilt package selection
+        if: runner.os == 'Linux'
+        run: bash Launcher/Test-AuroraPrebuilt.sh
+
       - name: Configure without graphics dependencies or game assets
         run: >-
           cmake -S runtime -B build-platform -G Ninja
@@ -96,9 +100,20 @@ jobs:
         shell: bash
         run: |
           cmake --build build-macos --target \
+            mkw_ppc_cr_logical_tests \
             mkw_platform_paths_tests \
             mkw_runtime_config_tests \
+            mkw_memory_access_tests \
             mkw_nand_save_tests \
+            mkw_nand_guest_path_tests \
+            mkw_host_file_tests \
+            mkw_system_bridge_tests \
+            mkw_u8_archive_tests \
+            mkw_runtime_config_io_tests \
+            mkw_pad_trigger_tests \
+            mkw_fiber_manager_tests \
+            mkw_audio_backend_ownership_tests \
+            mkw_network_receive_tests \
             mkw_nand_settings_tests \
             mkw_sc_serial_tests \
             mkw_input_expr_tests \
@@ -108,8 +123,20 @@ jobs:
             mkw_macos_context_abi_tests \
             mkw_macos_host_context_tests \
             mkw_macos_guest_flat_memory_tests \
-            mkw_macos_external_audio_tests
+            mkw_macos_external_audio_tests \
+            mkw_ax_mix_kernels_tests
 
       - name: Test execution substrate
         shell: bash
         run: ctest --test-dir build-macos --output-on-failure
+
+      - name: Check ARM audio kernels with sanitizers
+        shell: bash
+        run: |
+          clang++ -std=c++17 -O2 -fno-fast-math \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DMKW_AX_MIX_REQUIRE_NEON=1 \
+            -Iruntime/include -Iruntime/src/hle/audio \
+            runtime/tests/ax_mix_kernels_tests.cpp -o build-macos/ax-mix-sanitized
+          build-macos/ax-mix-sanitized
+          build-macos/mkw_ax_mix_kernels_tests --benchmark 20000
