@@ -83,9 +83,18 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Test Unix disc extraction
+        run: dotnet test translator/tests/Translator.Tests -c Release --filter FullyQualifiedName~DiscExtractionTests
+
       - name: Test macOS app dependency packaging
         shell: bash
-        run: bash Launcher/macos/test-publish-app.command
+        run: |
+          bash Launcher/macos/test-publish-app.command
+          python3 Launcher/macos/test-setup-run.py
 
       - name: Configure native runtime
         shell: bash
@@ -119,12 +128,14 @@ jobs:
             mkw_input_expr_tests \
             mkw_motion_trick_tests \
             mkw_bluetooth_controller_tests \
+            mkw_late_tick_start_tests \
             mkw_macos_native_compile \
             mkw_macos_context_abi_tests \
             mkw_macos_host_context_tests \
             mkw_macos_guest_flat_memory_tests \
             mkw_macos_external_audio_tests \
-            mkw_ax_mix_kernels_tests
+            mkw_ax_mix_kernels_tests \
+            mkw_ppc_known_single_tests
 
       - name: Test execution substrate
         shell: bash
