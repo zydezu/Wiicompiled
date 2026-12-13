@@ -65,6 +65,12 @@ target_include_directories(mkw_controller_mapping_rules_tests PRIVATE "${MKW_TES
 target_compile_features(mkw_controller_mapping_rules_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_controller_mapping_rules_tests COMMAND mkw_controller_mapping_rules_tests)
 
+add_executable(mkw_discord_presence_protocol_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/discord_presence_protocol_tests.cpp")
+target_include_directories(mkw_discord_presence_protocol_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_discord_presence_protocol_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_discord_presence_protocol_tests COMMAND mkw_discord_presence_protocol_tests)
+
 add_executable(mkw_runtime_config_tests "${MKW_TEST_RUNTIME_DIR}/tests/runtime_config_tests.cpp")
 target_include_directories(mkw_runtime_config_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include"
@@ -84,16 +90,30 @@ add_executable(mkw_memory_access_tests
 target_include_directories(mkw_memory_access_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(mkw_memory_access_tests PRIVATE cxx_std_20)
 target_compile_options(mkw_memory_access_tests PRIVATE -fno-fast-math -ffp-contract=off)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    # The psq stack-store comparison includes the SSSE3 psq helpers.
+    target_compile_options(mkw_memory_access_tests PRIVATE -march=x86-64-${MKW_X86_CPU_PROFILE})
+endif()
 if(MKW_PLATFORM_WINDOWS)
     target_link_libraries(mkw_memory_access_tests PRIVATE dbghelp)
 endif()
 add_test(NAME mkw_memory_access_tests COMMAND mkw_memory_access_tests)
 set_tests_properties(mkw_memory_access_tests PROPERTIES TIMEOUT 60)
+add_test(NAME mkw_memory_access_wrap_unmapped_tests COMMAND mkw_memory_access_tests wrap-unmapped)
+set_tests_properties(mkw_memory_access_wrap_unmapped_tests PROPERTIES TIMEOUT 60)
 
 add_executable(mkw_nand_save_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_save_tests.cpp")
 target_include_directories(mkw_nand_save_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
 target_compile_features(mkw_nand_save_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_nand_save_tests COMMAND mkw_nand_save_tests)
+
+add_executable(mkw_nand_commit_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/nand_commit_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/storage/nand_commit.cpp")
+target_include_directories(mkw_nand_commit_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_nand_commit_tests PRIVATE cxx_std_17)
+target_link_libraries(mkw_nand_commit_tests PRIVATE Threads::Threads)
+add_test(NAME mkw_nand_commit_tests COMMAND mkw_nand_commit_tests)
 
 add_executable(mkw_nand_guest_path_tests "${MKW_TEST_RUNTIME_DIR}/tests/nand_guest_path_tests.cpp")
 target_include_directories(mkw_nand_guest_path_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
@@ -127,7 +147,41 @@ if(MKW_PLATFORM_WINDOWS)
     target_compile_features(mkw_host_file_recovery_tests PRIVATE cxx_std_17)
     target_link_libraries(mkw_host_file_recovery_tests PRIVATE advapi32)
     add_test(NAME mkw_host_file_recovery_tests COMMAND mkw_host_file_recovery_tests)
+    add_executable(mkw_state_free_abi_tests "${MKW_TEST_RUNTIME_DIR}/tests/state_free_abi_tests.cpp")
+    target_include_directories(mkw_state_free_abi_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+    target_compile_features(mkw_state_free_abi_tests PRIVATE cxx_std_17)
+    target_compile_options(mkw_state_free_abi_tests PRIVATE -O2 -mno-red-zone)
+    add_test(NAME mkw_state_free_abi_tests COMMAND mkw_state_free_abi_tests)
 endif()
+
+add_executable(mkw_direct_indirect_dispatch_tests "${MKW_TEST_RUNTIME_DIR}/tests/direct_indirect_dispatch_tests.cpp")
+target_include_directories(mkw_direct_indirect_dispatch_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_direct_indirect_dispatch_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_direct_indirect_dispatch_tests COMMAND mkw_direct_indirect_dispatch_tests)
+
+add_executable(mkw_fpr_guard_tests "${MKW_TEST_RUNTIME_DIR}/tests/fpr_guard_tests.cpp")
+target_include_directories(mkw_fpr_guard_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_fpr_guard_tests PRIVATE cxx_std_17)
+add_test(NAME mkw_fpr_guard_tests COMMAND mkw_fpr_guard_tests)
+
+add_executable(mkw_indirect_dispatch_registry_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
+target_include_directories(mkw_indirect_dispatch_registry_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_indirect_dispatch_registry_tests PRIVATE cxx_std_17)
+set_target_properties(mkw_indirect_dispatch_registry_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_indirect_dispatch_registry_tests COMMAND mkw_indirect_dispatch_registry_tests)
+add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/indirect_dispatch_registry_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
+target_include_directories(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE
+    "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
+target_compile_features(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE cxx_std_17)
+target_compile_definitions(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE MKW_INDIRECT_DISPATCH_CROSSCHECK)
+set_target_properties(mkw_indirect_dispatch_registry_crosscheck_tests PROPERTIES UNITY_BUILD OFF)
+add_test(NAME mkw_indirect_dispatch_registry_crosscheck_tests COMMAND mkw_indirect_dispatch_registry_crosscheck_tests)
 
 add_executable(mkw_u8_archive_tests "${MKW_TEST_RUNTIME_DIR}/tests/u8_archive_tests.cpp")
 target_include_directories(mkw_u8_archive_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")

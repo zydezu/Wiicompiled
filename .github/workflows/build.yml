@@ -111,9 +111,12 @@ jobs:
           cmake --build build-macos --target \
             mkw_ppc_cr_logical_tests \
             mkw_platform_paths_tests \
+            mkw_controller_mapping_rules_tests \
+            mkw_discord_presence_protocol_tests \
             mkw_runtime_config_tests \
             mkw_memory_access_tests \
             mkw_nand_save_tests \
+            mkw_nand_commit_tests \
             mkw_nand_guest_path_tests \
             mkw_host_file_tests \
             mkw_system_bridge_tests \
@@ -135,7 +138,11 @@ jobs:
             mkw_macos_guest_flat_memory_tests \
             mkw_macos_external_audio_tests \
             mkw_ax_mix_kernels_tests \
-            mkw_ppc_known_single_tests
+            mkw_ppc_known_single_tests \
+            mkw_direct_indirect_dispatch_tests \
+            mkw_fpr_guard_tests \
+            mkw_indirect_dispatch_registry_tests \
+            mkw_indirect_dispatch_registry_crosscheck_tests
 
       - name: Test execution substrate
         shell: bash
