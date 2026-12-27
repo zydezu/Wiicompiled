@@ -111,16 +111,20 @@ jobs:
           cmake --build build-macos --target \
             mkw_ppc_cr_logical_tests \
             mkw_platform_paths_tests \
+            mkw_settings_scale_tests \
             mkw_controller_mapping_rules_tests \
             mkw_discord_presence_protocol_tests \
             mkw_runtime_config_tests \
+            mkw_pacing_warning_tests \
             mkw_memory_access_tests \
             mkw_nand_save_tests \
             mkw_nand_commit_tests \
             mkw_nand_guest_path_tests \
+            mkw_log_paths_tests \
             mkw_host_file_tests \
             mkw_system_bridge_tests \
             mkw_u8_archive_tests \
+            mkw_dvd_contract_tests \
             mkw_runtime_config_io_tests \
             mkw_pad_trigger_tests \
             mkw_fiber_manager_tests \

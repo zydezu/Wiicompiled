@@ -45,6 +45,13 @@ if(MKW_PLATFORM_WINDOWS AND MKW_HOST_IS_X86_64 AND MINGW AND CMAKE_CXX_COMPILER_
         # Pack adjacent register copies and keep live values across local helper calls.
         set(MKW_TRANSLATED_VECTOR_OPTIONS -fslp-vectorize "SHELL:-mllvm -enable-ipra")
     endif()
+    if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v4")
+        # LLVM's greedy allocator rematerializes high XMM constants at nearly every cold call.
+        check_cxx_compiler_flag("-O2 -mllvm -regalloc=basic" MKW_SUPPORTS_OPTIMIZED_BASIC_REGALLOC)
+        if(MKW_SUPPORTS_OPTIMIZED_BASIC_REGALLOC)
+            list(APPEND MKW_TRANSLATED_VECTOR_OPTIONS "SHELL:-mllvm -regalloc=basic")
+        endif()
+    endif()
 endif()
 
 function(mkw_apply_translated_compile_options target)
@@ -67,6 +74,20 @@ endfunction()
 if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS "mkw_translated=${MKW_TRANSLATED_COMPILE_JOBS}")
 endif()
+
+# Translated shards build for MKW_TRANSLATED_X86_PROFILE, which equals the runtime profile unless
+# MKW_TRANSLATED_X86_CPU_PROFILE raises it. Applied where the baseline arch goes, so the default
+# command line is unchanged.
+function(mkw_apply_translated_arch target)
+    if(NOT MKW_HOST_IS_X86_64)
+        mkw_apply_baseline_arch(${target})
+        return()
+    endif()
+    target_compile_options(${target} PRIVATE -march=x86-64-${MKW_TRANSLATED_X86_PROFILE})
+    if(MKW_TRANSLATED_X86_PROFILE STREQUAL "v2")
+        target_compile_definitions(${target} PRIVATE MKW_X86_CPU_PROFILE_V2=1)
+    endif()
+endfunction()
 
 function(mkw_bound_translated_compiles target)
     if(MKW_TRANSLATED_COMPILE_JOBS GREATER 0)
@@ -120,8 +141,10 @@ if(MKW_HOST_IS_X86_64)
     target_compile_features(mkw_cpu_baseline PRIVATE cxx_std_17)
     set_target_properties(mkw_cpu_baseline PROPERTIES UNITY_BUILD OFF)
     target_compile_options(mkw_cpu_baseline PRIVATE -w)
-    if(MKW_X86_CPU_PROFILE STREQUAL "v2")
+    if(MKW_HOST_GUARD_X86_PROFILE STREQUAL "v2")
         target_compile_definitions(mkw_cpu_baseline PRIVATE MKW_X86_CPU_PROFILE_V2=1)
+    elseif(MKW_HOST_GUARD_X86_PROFILE STREQUAL "v4")
+        target_compile_definitions(mkw_cpu_baseline PRIVATE MKW_X86_CPU_PROFILE_V4=1)
     endif()
 endif()
 
@@ -220,6 +243,11 @@ function(mkw_configure_product target)
 
     target_link_libraries(${target} PRIVATE
         aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)
+    if(MKW_PLATFORM_WINDOWS)
+        # A PDB of public symbols next to the executable lets crash logs name host frames in the runtime,
+        # aurora and translated code. Nothing is compiled with -g, so the generated code is unchanged.
+        target_link_options(${target} PRIVATE "LINKER:--pdb=")
+    endif()
     if(MKW_PLATFORM_MACOS)
         target_link_libraries(${target} PRIVATE
             "${MKW_IOKIT_FRAMEWORK}" "${MKW_COREFOUNDATION_FRAMEWORK}" "${MKW_COREAUDIO_FRAMEWORK}")
@@ -351,6 +379,14 @@ function(mkw_add_product_icon target)
     if(MKW_PLATFORM_WINDOWS)
         add_library(${target}_icon OBJECT "${MKW_RUNTIME_SOURCE_DIR}/resources/${target}.rc")
         target_sources(${target} PRIVATE $<TARGET_OBJECTS:${target}_icon>)
+    elseif(MKW_PLATFORM_LINUX)
+        set(icon "${MKW_RUNTIME_SOURCE_DIR}/resources/${target}.png")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${icon}")
+        file(READ "${icon}" png HEX)
+        string(REGEX REPLACE "(..)" "0x\\1," icon_bytes "${png}")
+        configure_file("${MKW_RUNTIME_SOURCE_DIR}/resources/linux_icon.cpp.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/${target}_icon.cpp" @ONLY)
+        target_sources(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${target}_icon.cpp")
     endif()
 endfunction()
 
@@ -387,8 +423,15 @@ endif()
 set(MKW_ALL_BUILD_TARGETS
     mkw_game_data mkw_base_shared mkw_base_registration mkw_base_sensitive mkw_retro_sensitive
     mkw_retro_rewind_functions mkw_retro_registration WiiCompiled RetroRewind)
+set(MKW_TRANSLATED_BUILD_TARGETS
+    mkw_base_shared mkw_base_registration mkw_base_sensitive mkw_retro_sensitive
+    mkw_retro_rewind_functions mkw_retro_registration)
 foreach(target IN LISTS MKW_ALL_BUILD_TARGETS)
     if(TARGET ${target})
-        mkw_apply_baseline_arch(${target})
+        if(target IN_LIST MKW_TRANSLATED_BUILD_TARGETS)
+            mkw_apply_translated_arch(${target})
+        else()
+            mkw_apply_baseline_arch(${target})
+        endif()
     endif()
 endforeach()

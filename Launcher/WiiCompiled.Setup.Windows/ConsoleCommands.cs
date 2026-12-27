@@ -167,7 +167,7 @@ internal static class ConsoleCommands
         }
         catch (Exception ex) when (reporter is not null)
         {
-            reporter.Failure(ex.Message);
+            reporter.Failure(ex.Message, InstallFailureCodes.For(ex));
             Console.Error.WriteLine(ex);
             return 1;
         }
@@ -212,7 +212,7 @@ internal static class ConsoleCommands
         {
             // The caller reads stdout as a protocol, so the failure has to arrive as the terminal
             // result line; the exception detail belongs on stderr and in the setup log.
-            ndjson.Failure(ex.Message);
+            ndjson.Failure(ex.Message, InstallFailureCodes.For(ex));
             Console.Error.WriteLine(ex);
             return 1;
         }
@@ -254,7 +254,7 @@ internal static class ConsoleCommands
         }
         catch (Exception ex) when (reporter is not null)
         {
-            reporter.Failure(ex.Message);
+            reporter.Failure(ex.Message, InstallFailureCodes.For(ex));
             Console.Error.WriteLine(ex);
             return 1;
         }
@@ -327,7 +327,8 @@ internal static class ConsoleCommands
         }
         catch (Exception ex) when (ndjson is not null)
         {
-            ndjson.Failure(ex is OperationCanceledException ? "Operation canceled." : ex.Message);
+            ndjson.Failure(ex is OperationCanceledException ? "Operation canceled." : ex.Message,
+                ToolkitIntegrity.IsFailure(ex) ? InstallFailureCodes.ToolkitIntegrity : InstallFailureCodes.For(ex));
             Console.Error.WriteLine(ex);
             return 1;
         }
@@ -386,7 +387,7 @@ internal static class ConsoleCommands
             new ProductState(ProductStatus.Absent, "Retro Rewind is not installed."));
 
     private static ProductsReport BuildReport(Installation installation,
-        RetroRewindCompileInputs? canonical, string? canonicalError,
+        RetroRewindCompileInputs? canonical, ProductState? canonicalError,
         bool? cachedRetroWfcPayloadMatches)
     {
         var toolkitFingerprint = installation.ResolveToolkitFingerprint();

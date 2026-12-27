@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using WiiCompiled.Setup.Common;
 
 namespace WiiCompiled.Setup.Linux;
@@ -55,17 +57,18 @@ internal static class DiscTool
 
             var dolSha = Sha256Of(dolPath);
             var relSha = Sha256Of(relPath);
+            // Worded like the Windows setup, which Wheel Wizard recognizes as an unsupported image.
+            var mismatches = new List<string>();
             if (!string.Equals(dolSha, manifest.DolSha256, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    $"main.dol sha256 mismatch: expected {manifest.DolSha256}, got {dolSha}. " +
-                    "This disc revision does not match what this project's manifest is pinned to.");
-            }
+                mismatches.Add($"main.dol has SHA-256 {dolSha} (expected {manifest.DolSha256})");
             if (!string.Equals(relSha, manifest.RelSha256, StringComparison.Ordinal))
+                mismatches.Add($"StaticR.rel has SHA-256 {relSha} (expected {manifest.RelSha256})");
+            if (mismatches.Count > 0)
             {
                 throw new InvalidOperationException(
-                    $"StaticR.rel sha256 mismatch: expected {manifest.RelSha256}, got {relSha}. " +
-                    "This disc revision does not match what this project's manifest is pinned to.");
+                    $"The disc is {manifest.GameId} but its game data does not match the supported clean revision: " +
+                    string.Join("; ", mismatches) + ". " +
+                    "Patched or otherwise modified game code cannot be installed safely.");
             }
 
             File.Copy(dolPath, Path.Combine(staging, "main.dol"));
@@ -103,8 +106,8 @@ internal static class DiscTool
     {
         var (exitCode, stdout, stderr) = await RunAsync(nodTool, ["info", isoPath], cancellationToken);
         if (exitCode != 0)
-            throw new InvalidOperationException(
-                $"nodtool could not read this disc image (exit {exitCode}): {stderr}{stdout}".Trim());
+            throw NodToolFailure.Create($"nodtool could not read this disc image (exit {exitCode}):",
+                stderr + "\n" + stdout, isoPath, (message, inner) => new InvalidOperationException(message, inner));
         return stdout;
     }
 
@@ -158,8 +161,8 @@ internal static class DiscTool
             });
         });
         if (exitCode != 0)
-            throw new InvalidOperationException(
-                $"nodtool extract {isoPath} failed (exit {exitCode}): {stderr}{stdout}");
+            throw NodToolFailure.Create($"nodtool extract failed (exit {exitCode}):", stderr + "\n" + stdout, isoPath,
+                (message, inner) => new InvalidOperationException(message, inner));
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunAsync(
@@ -273,27 +276,62 @@ internal static class DiscTool
     private static extern int GetProcessGroup(int pid);
 
     private const string PublicationDirectory = ".disc-publication";
+    private const string RetiredDirectory = ".disc-publication-complete";
     private static readonly string[] PublishedNames = ["DATA", "main.dol", "StaticR.rel", ExtractionMarker];
+    private static readonly string[] MacNames = ["DATA", ".data-manifest", "main.dol", "StaticR.rel"];
 
     // FileShare.None uses the same Unix flock as extract-disc.command.
+    private static FileStream LockAssets(string assetsDirectory) =>
+        new(Path.Combine(assetsDirectory, ".disc-extraction.lock"), FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None);
+
+    public static async Task<FileStream> WaitForAssetsAsync(string assetsDirectory, IInstallReporter reporter,
+        CancellationToken token)
+    {
+        Directory.CreateDirectory(assetsDirectory);
+        var waited = Stopwatch.StartNew();
+        var reported = false;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            FileStream file;
+            try
+            {
+                file = LockAssets(assetsDirectory);
+            }
+            catch (IOException ex) when (IsLockContention(ex))
+            {
+                if (waited.Elapsed >= TimeSpan.FromMinutes(10))
+                    throw new IOException("Disc assets are still in use. Close the game or wait for setup to finish, then retry.", ex);
+                if (!reported)
+                {
+                    reporter.Progress(InstallStages.Validate, "Waiting for setup or the game to release the disc assets", 1);
+                    reported = true;
+                }
+                await Task.Delay(500, token);
+                continue;
+            }
+            return RecoverAssets(assetsDirectory, file);
+        }
+    }
+
+    // Unix flock reports EWOULDBLOCK. Windows reports ERROR_SHARING_VIOLATION.
+    private static bool IsLockContention(IOException error) =>
+        (error.HResult & 0xffff) == (OperatingSystem.IsWindows() ? 32 : OperatingSystem.IsMacOS() ? 35 : 11);
+
     public static FileStream OpenAssets(string assetsDirectory)
     {
         Directory.CreateDirectory(assetsDirectory);
-        var file = new FileStream(Path.Combine(assetsDirectory, ".disc-extraction.lock"), FileMode.OpenOrCreate,
-            FileAccess.ReadWrite, FileShare.None);
+        return RecoverAssets(assetsDirectory, LockAssets(assetsDirectory));
+    }
+
+    private static FileStream RecoverAssets(string assetsDirectory, FileStream file)
+    {
         try
         {
-            var entry = Directory.EnumerateDirectories(assetsDirectory, ".previous-extraction-*")
-                .Concat(Directory.EnumerateDirectories(assetsDirectory, ".extract-stage-*")).FirstOrDefault();
-            if (entry is not null)
-            {
-                if (System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(entry),
-                    @"^\.(previous-extraction-[0-9]+-[0-9]{8}-[0-9]{6}|extract-stage-[0-9]+)\z"))
-                    throw new IOException($"Interrupted Mac disc extraction at {entry}. Run the standalone setup to recover it first.");
-                throw new IOException($"Unrecognized disc extraction backup at {entry}. Move it outside the Assets directory and keep it for manual recovery.");
-            }
-            if (Directory.Exists(Path.Combine(assetsDirectory, ".disc-shell-publication")))
-                throw new IOException("An interrupted Mac disc extraction exists. Run the standalone setup to recover it first.");
+            var retired = Path.Combine(assetsDirectory, RetiredDirectory);
+            if (HasValidEntry(retired, 0)) Directory.Delete(retired, recursive: true);
+            RecoverMacExtraction(assetsDirectory);
             RecoverPublication(assetsDirectory);
             ReclaimStages(assetsDirectory);
             return file;
@@ -302,6 +340,123 @@ internal static class DiscTool
         {
             file.Dispose();
             throw;
+        }
+    }
+
+    private static void RecoverMacExtraction(string assetsDirectory)
+    {
+        var stages = new List<string>();
+        string? backup = null;
+        // These installers predate the shared lock.
+        foreach (var entry in Directory.EnumerateFileSystemEntries(assetsDirectory, ".previous-extraction-*")
+                     .Concat(Directory.EnumerateFileSystemEntries(assetsDirectory, ".extract-stage-*")))
+        {
+            var match = Regex.Match(Path.GetFileName(entry),
+                @"^\.(?:previous-extraction-(?<pid>[0-9]+)-[0-9]{8}-[0-9]{6}|extract-stage-(?<pid>[0-9]+))\z");
+            if (!int.TryParse(match.Groups["pid"].Value, out var pid) || pid <= 0 || !HasValidEntry(entry, 0))
+                throw new IOException($"Unrecognized disc extraction backup at {entry}. Move it outside the Assets directory and keep it for manual recovery.");
+            if (!LegacyOwnerExited(pid))
+                throw new IOException("Another disc extraction may still be running. Wait for it to finish, then retry.");
+            CheckMacContents(entry, journal: false);
+            if (match.Value.StartsWith(".extract-stage-", StringComparison.Ordinal)) stages.Add(entry);
+            else if (backup is null) backup = entry;
+            else throw new IOException($"Multiple interrupted disc backups found in {assetsDirectory}. No files were changed.");
+        }
+
+        var journal = Path.Combine(assetsDirectory, ".disc-shell-publication");
+        var hasJournal = HasValidEntry(journal, 0);
+        if ((hasJournal && backup is not null) ||
+            ((hasJournal || backup is not null) && HasValidEntry(Path.Combine(assetsDirectory, PublicationDirectory), 0)))
+            throw new IOException($"Conflicting disc backups found in {assetsDirectory}. No files were changed.");
+
+        if (hasJournal)
+        {
+            CheckMacContents(journal, journal: true);
+            var originals = Path.Combine(journal, "originals");
+            var marker = Path.Combine(journal, "committed");
+            var committed = HasValidEntry(marker, 1);
+            if (!HasValidEntry(originals, 1) || new FileInfo(originals).Length > MacNames.Length + 1 ||
+                (committed && new FileInfo(marker).Length != 0))
+                throw new InvalidDataException($"Invalid disc extraction journal: {journal}");
+            var bits = File.ReadAllText(originals).TrimEnd('\n');
+            if (bits.Length != MacNames.Length || bits.Any(bit => bit is not ('0' or '1')))
+                throw new InvalidDataException($"Invalid disc extraction journal: {journal}");
+            FinishPublication(assetsDirectory, journal, MacNames, committed, bits.Select(bit => bit == '1').ToArray());
+        }
+        else if (backup is not null)
+        {
+            var live = MacNames.Select((name, i) => HasValidEntry(Path.Combine(assetsDirectory, name), i)).ToArray();
+            var saved = MacNames.Select((name, i) => HasValidEntry(Path.Combine(backup, name), i)).ToArray();
+            var complete = live.All(present => present);
+            // Only overlapping entries prove a replacement started. Shell rollback also moves DATA first.
+            if (!complete && live.Zip(saved).Any(pair => pair.First && pair.Second))
+            {
+                // Keep the overlap until all new-only entries are gone, even if cleanup is interrupted.
+                foreach (var i in Enumerable.Range(0, MacNames.Length).Where(i => live[i]).OrderBy(i => saved[i]))
+                    DeleteEntry(Path.Combine(assetsDirectory, MacNames[i]), i);
+                Array.Clear(live);
+            }
+            else if (!complete && live[0])
+            {
+                var data = Path.Combine(assetsDirectory, "DATA");
+                bool Differs(string path)
+                {
+                    var original = Path.Combine(backup, Path.GetFileName(path));
+                    return File.Exists(original) && File.Exists(path) && Sha256Of(path) != Sha256Of(original);
+                }
+                if (Differs(Path.Combine(data, "sys", "main.dol")) || Differs(Path.Combine(data, "files", "rel", "StaticR.rel")))
+                    throw new IOException($"The extracted game files don't match the backup at {backup}. " +
+                        "Setup couldn't determine which files to restore. Both copies were kept.");
+            }
+            FinishPublication(assetsDirectory, backup, MacNames, complete, live.Zip(saved, (a, b) => a || b).ToArray());
+        }
+        // Legacy nodtool can outlive its parent. Those stages record no child PID.
+        if (stages.Count > 0)
+        {
+            var writers = Process.GetProcessesByName("nodtool");
+            foreach (var writer in writers) writer.Dispose();
+            if (writers.Length == 0)
+                foreach (var stage in stages) TryDeleteDirectory(stage);
+        }
+        // Current shell stages and their extracting children hold the same lock as this lease.
+        foreach (var stage in Directory.EnumerateDirectories(assetsDirectory, ".shell-extract.*"))
+        {
+            if (!Regex.IsMatch(Path.GetFileName(stage), @"^\.shell-extract\.[a-zA-Z0-9]{8}\z") ||
+                (File.GetAttributes(stage) & FileAttributes.ReparsePoint) != 0) continue;
+            if (Directory.EnumerateFileSystemEntries(stage).All(IsMacStageEntry)) TryDeleteDirectory(stage);
+        }
+    }
+
+    private static bool LegacyOwnerExited(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.HasExited;
+        }
+        catch (ArgumentException) { return true; }
+    }
+
+    private static bool IsMacStageEntry(string path)
+    {
+        if (Path.GetFileName(path) is not ("publication" or "previous")) return IsMacEntry(path, journal: false);
+        return MatchesEntryType(File.GetAttributes(path), directory: true) &&
+               Directory.EnumerateFileSystemEntries(path).All(entry => IsMacEntry(entry, journal: true));
+    }
+
+    private static bool IsMacEntry(string path, bool journal)
+    {
+        var name = Path.GetFileName(path);
+        if (!MacNames.Contains(name) && !(journal && name is "originals" or "committed")) return false;
+        return MatchesEntryType(File.GetAttributes(path), directory: name == "DATA");
+    }
+
+    private static void CheckMacContents(string directory, bool journal)
+    {
+        foreach (var path in Directory.EnumerateFileSystemEntries(directory))
+        {
+            if (!IsMacEntry(path, journal))
+                throw new IOException($"Unrecognized file in interrupted disc extraction: {path}. The folder was preserved.");
         }
     }
 
@@ -412,9 +567,6 @@ internal static class DiscTool
     {
         var root = Path.Combine(assetsDirectory, PublicationDirectory);
         var journal = Path.Combine(root, "journal.json");
-        var completed = Path.Combine(assetsDirectory, ".disc-publication-complete");
-        if (Directory.Exists(completed))
-            Directory.Delete(completed, recursive: true);
         if (!Directory.Exists(root) && !File.Exists(root)) return;
         if (!Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
             throw new IOException($"Invalid disc publication directory: {root}");
@@ -431,42 +583,50 @@ internal static class DiscTool
         catch (FileNotFoundException) { state = null; }
         if (state?.Committed is null || state.Originals is not { Length: 4 })
             throw new InvalidDataException($"The disc extraction journal is unreadable: {journal}");
+        FinishPublication(assetsDirectory, root, PublishedNames, state.Committed.Value, state.Originals);
+    }
+
+    private static void FinishPublication(string assetsDirectory, string root, string[] names, bool committed, bool[] originals)
+    {
         // Validate the entire recovery plan before changing any live entry.
-        for (var i = 0; i < PublishedNames.Length; i++)
+        for (var i = 0; i < names.Length; i++)
         {
-            var live = Path.Combine(assetsDirectory, PublishedNames[i]);
-            var backup = Path.Combine(root, PublishedNames[i]);
+            var live = Path.Combine(assetsDirectory, names[i]);
+            var backup = Path.Combine(root, names[i]);
             var hasLive = HasValidEntry(live, i);
             var hasBackup = HasValidEntry(backup, i);
-            if (!state.Originals[i] && hasBackup)
+            if (!originals[i] && hasBackup)
                 throw new InvalidDataException($"Unexpected disc extraction backup: {backup}");
-            if (state.Committed == true ? !hasLive : state.Originals[i] && !hasBackup && !hasLive)
+            if (committed ? !hasLive : originals[i] && !hasBackup && !hasLive)
                 throw new IOException($"The disc publication is incomplete: {live}");
         }
-        if (state.Committed == false)
+        if (!committed)
         {
-            for (var i = PublishedNames.Length - 1; i >= 0; i--)
+            for (var i = names.Length - 1; i >= 0; i--)
             {
-                var live = Path.Combine(assetsDirectory, PublishedNames[i]);
-                var backup = Path.Combine(root, PublishedNames[i]);
+                var live = Path.Combine(assetsDirectory, names[i]);
+                var backup = Path.Combine(root, names[i]);
                 if (i == 0 ? Directory.Exists(backup) : File.Exists(backup))
                 {
                     DeleteEntry(live, i);
                     MoveEntry(backup, live, i);
                 }
-                else if (!state.Originals[i]) DeleteEntry(live, i);
+                else if (!originals[i]) DeleteEntry(live, i);
                 else if (!(i == 0 ? Directory.Exists(live) : File.Exists(live)))
                     throw new IOException($"The previous disc extraction is missing: {live}");
             }
         }
         // Keep the journal until all backups are removed so cleanup itself is restartable.
-        for (var i = 0; i < PublishedNames.Length; i++)
-            DeleteEntry(Path.Combine(root, PublishedNames[i]), i);
+        for (var i = 0; i < names.Length; i++)
+            DeleteEntry(Path.Combine(root, names[i]), i);
         // Retire the directory atomically so a kill during deletion cannot leave a journal-less transaction.
-        var retired = Path.Combine(assetsDirectory, ".disc-publication-complete");
+        var retired = Path.Combine(assetsDirectory, RetiredDirectory);
         Directory.Move(root, retired);
         TryDeleteDirectory(retired);
     }
+
+    private static bool MatchesEntryType(FileAttributes attributes, bool directory) =>
+        !attributes.HasFlag(FileAttributes.ReparsePoint) && attributes.HasFlag(FileAttributes.Directory) == directory;
 
     private static bool HasValidEntry(string path, int index)
     {
@@ -474,7 +634,7 @@ internal static class DiscTool
         try { attributes = File.GetAttributes(path); }
         catch (FileNotFoundException) { return false; }
         catch (DirectoryNotFoundException) { return false; }
-        if (attributes.HasFlag(FileAttributes.ReparsePoint) || attributes.HasFlag(FileAttributes.Directory) != (index == 0))
+        if (!MatchesEntryType(attributes, directory: index == 0))
             throw new IOException($"Invalid disc publication entry: {path}");
         return true;
     }

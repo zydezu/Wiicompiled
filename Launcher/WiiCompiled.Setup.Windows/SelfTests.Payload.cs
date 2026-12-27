@@ -17,11 +17,13 @@ internal static partial class SelfTests
         Test("Parallel extraction of an appended payload", TestParallelAppendedExtraction, failures);
         Test("Payload inventory stat check", TestPayloadInventoryStatCheck, failures);
         Test("Asset-only and translator-only extraction", TestPartialPayloadExtraction, failures);
+        Test("Updates replace only changed parts", TestChangedUnitsPublication, failures);
         Test("Published toolkit retry recovery", TestPublishedToolkitRecovery, failures);
         Test("Workspace caches survive commit and rollback", TestWorkspaceCachesHeldAcrossPublication, failures);
         Test("Preverified toolkit identities", TestPreverifiedToolkitIdentities, failures);
         Test("Narrowed cache identities", TestNarrowedCacheIdentities, failures);
         Test("Progress JSON stays monotonic", TestProgressJsonMonotonic, failures);
+        Test("Failure results carry their code", TestFailureResultCode, failures);
         Test("Upgrade from older toolkit state and manifest", TestUpgradeFixtures, failures);
     }
 
@@ -364,6 +366,16 @@ internal static partial class SelfTests
         Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
         File.WriteAllText(cache, "cache");
         Expect(true, "A build cache was reported as foreign workspace content", "BuildWorkspace/", false);
+        var setAside = Path.Combine(install, "BuildWorkspace", "native-build.old-20260101000000000", "a.obj");
+        Directory.CreateDirectory(Path.GetDirectoryName(setAside)!);
+        File.WriteAllText(setAside, "locked");
+        Expect(true, "A build cache moved aside was reported as foreign workspace content", "BuildWorkspace/", false);
+        Directory.Delete(Path.GetDirectoryName(setAside)!, recursive: true);
+        var notSetAside = Path.Combine(install, "BuildWorkspace", "native-build.old-backup", "a.obj");
+        Directory.CreateDirectory(Path.GetDirectoryName(notSetAside)!);
+        File.WriteAllText(notSetAside, "foreign");
+        Expect(false, "A folder only named like a moved-aside cache was accepted", "BuildWorkspace/", false);
+        Directory.Delete(Path.GetDirectoryName(notSetAside)!, recursive: true);
 
         var foreign = Path.Combine(install, "BuildWorkspace", "runtime", "foreign.txt");
         File.WriteAllText(foreign, "foreign");
@@ -537,6 +549,94 @@ internal static partial class SelfTests
         }
     });
 
+    /// <summary>
+    /// An update extracts and publishes only the parts whose bytes differ, leaves everything else
+    /// (the build caches included) in place, and restores the previous parts on a rollback.
+    /// </summary>
+    private static void TestChangedUnitsPublication() => WithTempDirectory("units", directory =>
+    {
+        var release = BuildFakeRelease(directory);
+        using var payload = PayloadArchive.OpenZip(release.Zip);
+        var inventory = payload.TryReadInventory(release.Manifest)!;
+
+        foreach (var committed in new[] { true, false })
+        {
+            var install = Path.Combine(directory, $"install-{committed}");
+            ExtractRelease(payload, install);
+            string At(string relative) => Path.Combine(install, relative.Replace('/', Path.DirectorySeparatorChar));
+            List<string> Changed() =>
+            [
+                .. inventory.ChangedUnits(install, "Toolkit/", true, CancellationToken.None)!,
+                .. inventory.ChangedUnits(install, "BuildWorkspace/", false, CancellationToken.None)!
+            ];
+            void Expect(string description, params string[] expected)
+            {
+                var actual = Changed();
+                if (!actual.Order(StringComparer.Ordinal).SequenceEqual(expected.Order(StringComparer.Ordinal)))
+                    throw new Exception($"{description}: {string.Join(", ", actual)}");
+            }
+
+            Expect("An unchanged installation has changed parts");
+            var cache = At("BuildWorkspace/native-build/CMakeCache.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
+            File.WriteAllText(cache, "kept");
+            Expect("A build cache counted as a changed part");
+
+            // Same sizes, so only the content tells them apart.
+            void Alter(string relative, bool normalize)
+            {
+                var bytes = File.ReadAllBytes(At(relative));
+                bytes[0] ^= 1;
+                File.WriteAllBytes(At(relative), bytes);
+                if (normalize) PayloadArchive.NormalizeExtractedTimestamp(At(relative));
+            }
+            Alter("Toolkit/nodtool.exe", normalize: true);
+            Alter("BuildWorkspace/LocalBuild.ps1", normalize: false);
+            Alter("BuildWorkspace/projects/mkwii/MAP.txt", normalize: false);
+            Directory.Delete(At("BuildWorkspace/Dependencies/zlib"), recursive: true);
+            File.WriteAllText(At("BuildWorkspace/Dependencies/fmt/removed.txt"), "from the previous release");
+            string[] expected =
+            [
+                "Toolkit/nodtool.exe", "BuildWorkspace/LocalBuild.ps1", "BuildWorkspace/projects/",
+                "BuildWorkspace/Dependencies/zlib/", "BuildWorkspace/Dependencies/fmt/"
+            ];
+            Expect("The wrong parts were selected", expected);
+
+            var staging = Path.Combine(install, "staging");
+            var extracted = new Dictionary<string, PayloadFileIdentity>(StringComparer.Ordinal);
+            payload.ExtractUnits(expected, staging, extracted);
+            foreach (var unit in expected) inventory.VerifyExtracted(unit, extracted);
+            var entries = new List<InstallTransactionEntry>();
+            InstallerEngine.AddUnitEntries(entries, expected, staging, install);
+            using (var transaction = InstallTransaction.Begin(install, null, entries.ToArray()))
+            {
+                transaction.Publish();
+                if (committed) transaction.Commit();
+            }
+
+            if (committed) Expect("The parts are not the release's after publication");
+            else Expect("A rollback did not restore the previous parts", expected);
+            if (committed && (inventory.StatCheck(install, "Toolkit/", true).Count != 0 ||
+                              inventory.StatCheck(install, "BuildWorkspace/", false).Count != 0))
+                throw new Exception("The installation is not the release's after a partial publication.");
+            if (File.ReadAllText(cache) != "kept") throw new Exception("A partial publication lost the build caches.");
+
+            void ExpectWhole(string description, string prefix)
+            {
+                if (inventory.ChangedUnits(install, prefix, false, CancellationToken.None) is not null)
+                    throw new Exception(description + " did not fall back to replacing everything.");
+            }
+            File.WriteAllText(At("Toolkit/old.dll"), "no longer shipped");
+            ExpectWhole("A removed toolkit file", "Toolkit/");
+            Directory.CreateDirectory(At("BuildWorkspace/Dependencies/old"));
+            ExpectWhole("A removed dependency", "BuildWorkspace/");
+            Directory.Delete(At("BuildWorkspace/Dependencies/old"));
+            Directory.Delete(At("BuildWorkspace/Dependencies/fmt"), recursive: true);
+            File.WriteAllText(At("BuildWorkspace/Dependencies/fmt"), "a file in place of a directory");
+            ExpectWhole("A file in place of a dependency", "BuildWorkspace/");
+        }
+    });
+
     private static void TestPublishedToolkitRecovery() => WithTempDirectory("recovery", directory =>
     {
         var release = BuildFakeRelease(directory);
@@ -610,6 +710,27 @@ internal static partial class SelfTests
             throw new Exception("Preverified identities of a different toolkit skipped verification.");
         }
         catch (InvalidDataException) { }
+
+        // The runtime assets products are repaired from are restored only by the release, like the toolkit.
+        void ExpectIntegrityFailure(string description)
+        {
+            try
+            {
+                repair.VerifyRuntimeAssetSource(fingerprint, CancellationToken.None);
+                throw new Exception(description + " was accepted as a runtime-asset source.");
+            }
+            catch (InvalidDataException ex) when (ToolkitIntegrity.IsFailure(ex)) { }
+        }
+        var assets = ToolkitFingerprint.ComputeRuntimeAssets(root);
+        if (repair.VerifyRuntimeAssetSource(fingerprint, CancellationToken.None) != assets)
+            throw new Exception("Intact runtime assets were not verified.");
+        var coefficients = Path.Combine(root, "BuildWorkspace", "runtime", "assets", "dsp", "dsp_coef.bin");
+        File.WriteAllText(coefficients, "tampered");
+        ExpectIntegrityFailure("A modified runtime asset");
+        File.Delete(coefficients);
+        ExpectIntegrityFailure("A missing runtime asset");
+        installation.WriteToolkitState(fingerprint, ToolkitFingerprint.ComputePackage(root), "wiicompiled-v1", "");
+        ExpectIntegrityFailure("Runtime assets without recorded provenance");
     });
 
     /// <summary>
@@ -802,6 +923,49 @@ internal static partial class SelfTests
             throw new Exception("Progress stage identifiers were not passed through unchanged.");
         if (JsonDocument.Parse(lines[^1]).RootElement.GetProperty("type").GetString() != "result")
             throw new Exception("The result line is not the last line.");
+    }
+
+    /// <summary>
+    /// Wheel Wizard re-applies the release setup only on the toolkit-integrity code, so a repair that
+    /// fails that way must say so, and every other failure keeps the plain shape older frontends read.
+    /// </summary>
+    private static void TestFailureResultCode()
+    {
+        static JsonElement Result(Action<NdjsonInstallReporter> fail, Action<string>? log = null)
+        {
+            var original = Console.Out;
+            var captured = new StringWriter();
+            Console.SetOut(captured);
+            try
+            {
+                fail(new NdjsonInstallReporter("1.0.0", log));
+            }
+            finally
+            {
+                Console.SetOut(original);
+            }
+            return JsonDocument.Parse(captured.ToString().Trim()).RootElement;
+        }
+
+        var exception = ToolkitIntegrity.Failure("modified");
+        var coded = Result(reporter => reporter.Failure(exception.Message,
+            ToolkitIntegrity.IsFailure(exception) ? InstallFailureCodes.ToolkitIntegrity : null));
+        if (coded.GetProperty("success").GetBoolean() ||
+            !coded.TryGetProperty("code", out var code) || code.GetString() != "toolkit-integrity")
+            throw new Exception("A toolkit-integrity failure did not report its code.");
+
+        var full = Result(reporter =>
+        {
+            reporter.Diagnostic("extracting");
+            reporter.Failure("full", InstallFailureCodes.DiskFull);
+        }, _ => throw new IOException("log volume full"));
+        if (full.GetProperty("code").GetString() != InstallFailureCodes.DiskFull)
+            throw new Exception("A failed log write lost the disk-full result.");
+        var plain = Result(reporter => reporter.Failure("other"));
+        if (plain.TryGetProperty("code", out _) || plain.GetProperty("error").GetString() != "other")
+            throw new Exception("A failure without a code changed the result shape.");
+        if (ToolkitIntegrity.IsFailure(new InvalidDataException("other")))
+            throw new Exception("An unmarked exception was classified as a toolkit-integrity failure.");
     }
 
     /// <summary>
